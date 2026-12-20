@@ -19,13 +19,13 @@ import inspect
 import logging
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timedelta, tzinfo
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 from warnings import warn
 
 from ..device import Device, DeviceInfo, WifiNetwork
 from ..device_type import DeviceType
-from ..deviceconfig import DeviceConfig
-from ..exceptions import KasaException, UnsupportedDeviceError
+from ..deviceconfig import DeviceConfig, DeviceEncryptionType
+from ..exceptions import KasaException, TimeoutError, UnsupportedDeviceError
 from ..feature import Feature
 from ..module import Module
 from ..modulemapping import ModuleMapping, ModuleName
@@ -131,12 +131,8 @@ class IotDevice(Device):
         When initialized using discovery or using a subclass,
         you can check the type of the device:
 
-        >>> dev.is_bulb
-        False
-        >>> dev.is_strip
-        False
-        >>> dev.is_plug
-        True
+        >>> dev.device_type
+        <DeviceType.Plug: 'plug'>
 
         You can also get the hardware and software as a dict,
         or access the full device response:
@@ -163,24 +159,32 @@ class IotDevice(Device):
         Some devices provide energy consumption meter,
         and regular update will already fetch some information:
 
-        >>> dev.has_emeter
+        >>> Module.Energy in dev.modules
         True
-        >>> dev.emeter_realtime
+        >>> energy = dev.modules[Module.Energy]
+        >>> energy.status
         <EmeterStatus power=0.928511 voltage=231.067823 current=0.014937 total=55.139>
-        >>> dev.emeter_today
-        >>> dev.emeter_this_month
+        >>> energy.consumption_today
+        >>> energy.consumption_this_month
 
         You can also query the historical data (note that these needs to be awaited),
         keyed with month/day:
 
-        >>> asyncio.run(dev.get_emeter_monthly(year=2016))
+        >>> asyncio.run(energy.get_monthly_stats(year=2016))
         {11: 1.089, 12: 1.582}
-        >>> asyncio.run(dev.get_emeter_daily(year=2016, month=11))
+        >>> asyncio.run(energy.get_daily_stats(year=2016, month=11))
         {24: 0.026, 25: 0.109}
 
     """
 
     emeter_type = "emeter"
+
+    #: Modules that are only queried by supports_module(), not by update().
+    _OPTIONAL_MODULES: ClassVar[
+        dict[str | ModuleName[Any], tuple[type[IotModule], str]]
+    ] = {
+        Module.IotHomeKit: (HomeKit, "smartlife.iot.homekit"),
+    }
 
     def __init__(
         self,
@@ -198,6 +202,7 @@ class IotDevice(Device):
         self._children: Mapping[str, IotDevice] = {}
         self._modules: dict[str | ModuleName[Module], IotModule] = {}
         self._on_since: datetime | None = None
+        self._optional_module_support: dict[str | ModuleName[Module], bool] = {}
 
     @property
     def children(self) -> Sequence[IotDevice]:
@@ -235,13 +240,6 @@ class IotDevice(Device):
             request = {"context": {"child_ids": child_ids}, target: {cmd: arg}}
 
         return request
-
-    def _verify_emeter(self) -> None:
-        """Raise an exception if there is no emeter."""
-        if not self.has_emeter:
-            raise KasaException("Device has no emeter")
-        if self.emeter_type not in self._last_update:
-            raise KasaException("update() required prior accessing emeter")
 
     async def _query_helper(
         self,
@@ -289,12 +287,6 @@ class IotDevice(Device):
         """Return a set of features that the device supports."""
         return self._features
 
-    @property  # type: ignore
-    @requires_update
-    def has_emeter(self) -> bool:
-        """Return True if device has an energy meter."""
-        return "ENE" in self._legacy_features
-
     async def get_sys_info(self) -> dict[str, Any]:
         """Retrieve system information."""
         return await self._query_helper("system", "get_sysinfo")
@@ -330,9 +322,7 @@ class IotDevice(Device):
 
     async def _initialize_modules(self) -> None:
         """Initialize modules not added in init."""
-        self.add_module(Module.IotHomeKit, HomeKit(self, "smartlife.iot.homekit"))
-
-        if self.has_emeter:
+        if "ENE" in self._legacy_features:
             _LOGGER.debug(
                 "The device has emeter, querying its information along sysinfo"
             )
@@ -443,6 +433,27 @@ class IotDevice(Device):
                     supported[module_name] = module
 
             self._supported_modules = supported
+
+    async def supports_module(self, module: ModuleName[Module] | str) -> bool:
+        """Return True if the device supports the module.
+
+        Optional modules are checked with a separate query, the result is remembered.
+        """
+        if (optional := self._OPTIONAL_MODULES.get(module)) is None:
+            return await super().supports_module(module)
+
+        if module not in self._optional_module_support:
+            module_class, key = optional
+            query = module_class(self, key).query()
+            try:
+                response = await self.protocol.query(query, retry_count=0)
+            except TimeoutError:
+                return False
+            data = response.get(key)
+            self._optional_module_support[module] = (
+                isinstance(data, dict) and "err_code" not in data
+            )
+        return self._optional_module_support[module]
 
     def update_from_discover_info(self, info: dict[str, Any]) -> None:
         """Update state from info from the discover call."""
@@ -703,6 +714,13 @@ class IotDevice(Device):
     @property
     def max_device_response_size(self) -> int:
         """Returns the maximum response size the device can safely construct."""
+        # Over KLAP, some devices answer a request whose response would be
+        # larger than about 4 KiB with a plain html page instead of a response,
+        # and have even less room right after a state change.
+        if self.config.connection_type.encryption_type is DeviceEncryptionType.Klap:
+            return 2048
+        if self.device_type in {DeviceType.Bulb, DeviceType.LightStrip}:
+            return 4096
         return 16 * 1024
 
     @property

@@ -109,9 +109,23 @@ class SmartDevice(Device):
         can't be created to avoid spamming the logs on every update.
         """
         changed = False
+        if (
+            child_component_list := child_device_components_resp.get(
+                "child_component_list"
+            )
+        ) is None:
+            # Some hubs intermittently return the component list without the
+            # list itself, e.g. an H200 without children. Keep the known children
+            # instead of deleting them, the next update will reconcile.
+            _LOGGER.debug(
+                "No child component list for device %s, response: %s",
+                self.host,
+                child_device_components_resp,
+            )
+            return changed
+
         smart_children_components = {
-            child["device_id"]: child
-            for child in child_device_components_resp["child_component_list"]
+            child["device_id"]: child for child in child_component_list
         }
         children = self._children
         child_ids: set[str] = set()
@@ -260,9 +274,6 @@ class SmartDevice(Device):
 
     async def update(self, update_children: bool = True) -> None:
         """Update the device."""
-        if self.credentials is None and self.credentials_hash is None:
-            raise AuthenticationError("Tapo plug requires authentication.")
-
         first_update = self._last_update_time is None
         now = time.monotonic()
         self._last_update_time = now
@@ -702,11 +713,6 @@ class SmartDevice(Device):
         return ssid
 
     @property
-    def has_emeter(self) -> bool:
-        """Return if the device has emeter."""
-        return Module.Energy in self.modules
-
-    @property
     def is_on(self) -> bool:
         """Return true if the device is on."""
         return bool(self._info.get("device_on"))
@@ -716,7 +722,7 @@ class SmartDevice(Device):
 
         See :meth:`is_on`.
         """
-        return await self.protocol.query({"set_device_info": {"device_on": on}})
+        return await self._query_helper("set_device_info", {"device_on": on})
 
     async def turn_on(self, **kwargs: Any) -> dict:
         """Turn on the device."""
@@ -819,8 +825,8 @@ class SmartDevice(Device):
 
     async def set_alias(self, alias: str) -> dict:
         """Set the device name (alias)."""
-        return await self.protocol.query(
-            {"set_device_info": {"nickname": base64.b64encode(alias.encode()).decode()}}
+        return await self._query_helper(
+            "set_device_info", {"nickname": base64.b64encode(alias.encode()).decode()}
         )
 
     async def reboot(self, delay: int = 1) -> None:
@@ -829,14 +835,14 @@ class SmartDevice(Device):
         Note that giving a delay of zero causes this to block,
         as the device reboots immediately without responding to the call.
         """
-        await self.protocol.query({"device_reboot": {"delay": delay}})
+        await self._query_helper("device_reboot", {"delay": delay})
 
     async def factory_reset(self) -> None:
         """Reset device back to factory settings.
 
         Note, this does not downgrade the firmware.
         """
-        await self.protocol.query("device_reset")
+        await self._query_helper("device_reset")
 
     @property
     def device_type(self) -> DeviceType:

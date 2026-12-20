@@ -31,7 +31,7 @@ from .modules import (
 )
 
 
-class BehaviorMode(str, Enum):
+class BehaviorMode(str, Enum):  # noqa: UP042 TODO: revisit, StrEnum changes str() output
     """Enum to present type of turn on behavior."""
 
     #: Return to the last state known state.
@@ -90,6 +90,8 @@ TPLINK_KELVIN = {
     "KL135": ColorTempRange(2500, 9000),
     r"KL120\(EU\)": ColorTempRange(2700, 6500),
     r"KL120\(US\)": ColorTempRange(2700, 5000),
+    r"KL400": ColorTempRange(2500, 9000),
+    r"KL420": ColorTempRange(2500, 9000),
     r"KL430": ColorTempRange(2500, 9000),
 }
 
@@ -223,6 +225,7 @@ class IotBulb(IotDevice):
 
     async def _initialize_modules(self) -> None:
         """Initialize modules not added in init."""
+        self.add_module(Module.Energy, Emeter(self, self.emeter_type))
         await super()._initialize_modules()
         self.add_module(
             Module.IotSchedule, Schedule(self, "smartlife.iot.common.schedule")
@@ -232,7 +235,6 @@ class IotBulb(IotDevice):
             Module.IotAntitheft, Antitheft(self, "smartlife.iot.common.anti_theft")
         )
         self.add_module(Module.Time, Time(self, "smartlife.iot.common.timesetting"))
-        self.add_module(Module.Energy, Emeter(self, self.emeter_type))
         self.add_module(Module.IotCountdown, Countdown(self, "countdown"))
         self.add_module(Module.IotCloud, Cloud(self, "smartlife.iot.common.cloud"))
         self.add_module(Module.Light, Light(self, self.LIGHT_SERVICE))
@@ -523,12 +525,6 @@ class IotBulb(IotDevice):
         """
         return await self._set_light_state({"on_off": 1}, transition=transition)
 
-    @property  # type: ignore
-    @requires_update
-    def has_emeter(self) -> bool:
-        """Return that the bulb has an emeter."""
-        return True
-
     async def set_alias(self, alias: str) -> dict:
         """Set the device name (alias).
 
@@ -537,8 +533,3 @@ class IotBulb(IotDevice):
         return await self._query_helper(
             "smartlife.iot.common.system", "set_dev_alias", {"alias": alias}
         )
-
-    @property
-    def max_device_response_size(self) -> int:
-        """Returns the maximum response size the device can safely construct."""
-        return 4096

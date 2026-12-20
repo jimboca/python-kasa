@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import builtins
 import logging
+import re
 import ssl
 import time
 from typing import Any
@@ -20,6 +22,9 @@ from .exceptions import (
 from .json import loads as json_loads
 
 _LOGGER = logging.getLogger(__name__)
+
+# The session token in /stok=<token>/ds URLs, e.g. after a camera's secure login
+_SESSION_TOKEN = re.compile(r"(stok=)[^/?#]+")
 
 
 def get_cookie_jar() -> aiohttp.CookieJar:
@@ -85,7 +90,8 @@ class HttpClient:
                 )
                 await asyncio.sleep(sleep)
 
-        _LOGGER.debug("Posting to %s", url)
+        if _LOGGER.isEnabledFor(logging.DEBUG):
+            _LOGGER.debug("Posting to %s", _SESSION_TOKEN.sub(r"\1REDACTED", str(url)))
         response_data = None
         self._last_url = url
         self.client.cookie_jar.clear()
@@ -144,7 +150,9 @@ class HttpClient:
             raise _ConnectionError(
                 f"Device connection error: {self._config.host}: {ex}", ex
             ) from ex
-        except (aiohttp.ServerTimeoutError, TimeoutError) as ex:
+        # TimeoutError is imported from kasa.exceptions and shadows the builtin,
+        # which is what aiohttp raises when ClientTimeout(total=...) expires.
+        except (aiohttp.ServerTimeoutError, builtins.TimeoutError) as ex:
             raise TimeoutError(
                 "Unable to query the device, "
                 + f"timed out: {self._config.host}: {ex}",

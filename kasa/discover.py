@@ -124,6 +124,7 @@ from kasa.exceptions import (
     KasaException,
     TimeoutError,
     UnsupportedDeviceError,
+    UnsupportedEncryptionError,
 )
 from kasa.iot.iotdevice import IotDevice, _extract_sys_info
 from kasa.json import DataClassJSONMixin
@@ -831,12 +832,29 @@ class Discover:
             # Reuse the login_version attribute to pass the max to transport
             login_version = max([int(i) for i in et])
 
+        if not encrypt_type and encrypt_schm.is_support_https and login_version == 3:
+            # Some camera firmwares (C460 1.2.2 for one) leave encrypt_type out
+            # of mgt_encrypt_schm and send no encrypt_info, only the top level
+            # encrypt_type list. "3" is the AES login that every other camera
+            # reports as sym_schm AES.
+            encrypt_type = DeviceEncryptionType.Aes.value
+
         if not encrypt_type:
             raise UnsupportedDeviceError(
                 f"Unsupported device {discovery_result.ip} of type {type_} "
                 + "with no encryption type",
                 discovery_result=discovery_result.to_dict(),
                 host=discovery_result.ip,
+            )
+
+        if encrypt_type not in {e.value for e in DeviceEncryptionType}:
+            raise UnsupportedEncryptionError(
+                f"Device {discovery_result.ip} ({type_}) uses unsupported "
+                f"encryption type {encrypt_type}, enabling third-party "
+                "compatibility in the official app may help",
+                discovery_result=discovery_result.to_dict(),
+                host=discovery_result.ip,
+                encryption_type=encrypt_type,
             )
         return DeviceConnectionParameters.from_values(
             type_,

@@ -160,8 +160,14 @@ class Module(ABC):
     )
     ChildLock: Final[ModuleName[smart.ChildLock]] = ModuleName("ChildLock")
     TriggerLogs: Final[ModuleName[smart.TriggerLogs]] = ModuleName("TriggerLogs")
+    TemperatureRecords: Final[ModuleName[smart.TemperatureRecords]] = ModuleName(
+        "TemperatureRecords"
+    )
     PowerProtection: Final[ModuleName[smart.PowerProtection]] = ModuleName(
         "PowerProtection"
+    )
+    LightStripSegment: Final[ModuleName[smart.LightStripSegment]] = ModuleName(
+        "LightStripSegment"
     )
 
     HomeKit: Final[ModuleName[smart.HomeKit]] = ModuleName("HomeKit")
@@ -171,6 +177,7 @@ class Module(ABC):
     Camera: Final[ModuleName[smartcam.Camera]] = ModuleName("Camera")
     LensMask: Final[ModuleName[smartcam.LensMask]] = ModuleName("LensMask")
     PanTilt: Final[ModuleName[smartcam.PanTilt]] = ModuleName("PanTilt")
+    FloodLight: Final[ModuleName[smartcam.FloodLight]] = ModuleName("FloodLight")
 
     # Vacuum modules
     Clean: Final[ModuleName[smart.Clean]] = ModuleName("Clean")

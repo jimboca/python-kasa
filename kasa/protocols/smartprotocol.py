@@ -55,6 +55,7 @@ REDACTORS: dict[str, Callable[[Any], Any] | None] = {
     "lo": lambda x: 0,  # lon on ks240
     "device_id": lambda x: "REDACTED_" + x[9::],
     "parent_device_id": lambda x: "REDACTED_" + x[9::],  # Hub attached children
+    "temp_sensor_device_id": lambda x: "REDACTED_" + x[9::],  # Thermostat source
     "original_device_id": lambda x: "REDACTED_" + x[9::],  # Strip children
     "nickname": lambda x: "I01BU0tFRF9OQU1FIw==" if x else "",
     "mac": mask_mac,
@@ -103,6 +104,8 @@ class SmartProtocol(BaseProtocol):
 
     BACKOFF_SECONDS_AFTER_TIMEOUT = 1
     DEFAULT_MULTI_REQUEST_BATCH_SIZE = 5
+    # True if the device rejects single requests, so batching is never disabled.
+    REQUIRES_MULTIREQUESTS = False
 
     def __init__(
         self,
@@ -221,18 +224,9 @@ class SmartProtocol(BaseProtocol):
         # Break the requests down as there can be a size limit
         step = self._multi_request_batch_size
         if step == 1:
-            # If step is 1 do not send request batches
-            for request in multi_requests:
-                method = request["method"]
-                req = self.get_smart_request(method, request.get("params"))
-                resp = await self._transport.send(req)
-                self._handle_response_error_code(
-                    resp, method, raise_on_error=raise_on_error
-                )
-                multi_result[method] = resp["result"]
-            return multi_result
-
-        for batch_num, i in enumerate(range(0, end, step)):
+            # Batching is off, so the loop at the end sends each request on its own
+            multi_requests = []
+        for batch_num, i in enumerate(range(0, len(multi_requests), step)):
             requests_step = multi_requests[i : i + step]
 
             smart_params = {"requests": requests_step}
@@ -245,7 +239,17 @@ class SmartProtocol(BaseProtocol):
                     batch_name,
                     pf(smart_request),
                 )
-            response_step = await self._transport.send(smart_request)
+            try:
+                response_step = await self._transport.send(smart_request)
+            except TimeoutError as ex:
+                if self.REQUIRES_MULTIREQUESTS:
+                    raise
+                # P300 does not respond to some batched requests (e.g. both child
+                # list requests together) so disable batching.
+                self._multi_request_batch_size = 1
+                raise _RetryableError(
+                    "Timeout during multi request, multi requests disabled"
+                ) from ex
             if debug_enabled:
                 if self._redact_data:
                     data = redact_data(response_step, REDACTORS)
@@ -269,6 +273,7 @@ class SmartProtocol(BaseProtocol):
                         SmartErrorCode.INTERNAL_UNKNOWN_ERROR,
                     }
                     and self._multi_request_batch_size != 1
+                    and not self.REQUIRES_MULTIREQUESTS
                 ):
                     self._multi_request_batch_size = 1
                     raise _RetryableError(
@@ -313,7 +318,12 @@ class SmartProtocol(BaseProtocol):
                 self._handle_response_error_code(
                     resp, method, raise_on_error=raise_on_error
                 )
-                multi_result[method] = resp.get("result")
+                result = resp.get("result")
+                if iterate_list_pages and result:
+                    await self._handle_response_lists(
+                        result, method, params, retry_count=retry_count
+                    )
+                multi_result[method] = result
         return multi_result
 
     async def _execute_query(

@@ -46,9 +46,9 @@ import asyncio
 import base64
 import datetime
 import hashlib
+import hmac
 import logging
 import secrets
-import ssl
 import struct
 import time
 from asyncio import Future
@@ -67,6 +67,7 @@ from kasa.json import loads as json_loads
 from kasa.protocols.protocol import md5
 
 from .basetransport import BaseTransport
+from .sslcontext import get_ssl_context
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -97,17 +98,6 @@ class KlapTransport(BaseTransport):
 
     SESSION_COOKIE_NAME = "TP_SESSIONID"
     TIMEOUT_COOKIE_NAME = "TIMEOUT"
-    # Copy & paste from sslaestransport
-    CIPHERS = ":".join(
-        [
-            "AES256-GCM-SHA384",
-            "AES256-SHA256",
-            "AES128-GCM-SHA256",
-            "AES128-SHA256",
-            "AES256-SHA",
-        ]
-    )
-    _ssl_context: ssl.SSLContext | None = None
 
     def __init__(
         self,
@@ -127,8 +117,6 @@ class KlapTransport(BaseTransport):
             self._local_auth_owner = self.generate_owner_hash(self._credentials).hex()
         else:
             self._local_auth_hash = base64.b64decode(self._credentials_hash.encode())  # type: ignore[union-attr]
-        self._default_credentials_auth_hash: dict[str, bytes] = {}
-        self._blank_auth_hash: bytes | None = None
         self._handshake_lock = asyncio.Lock()
         self._query_lock = asyncio.Lock()
         self._handshake_done: bool = False
@@ -162,6 +150,24 @@ class KlapTransport(BaseTransport):
             return None
         return base64.b64encode(self._local_auth_hash).decode()
 
+    @classmethod
+    def is_transport_credentials_hash(cls, credentials_hash: str) -> bool:
+        """Whether the hash has the shape this transport produces.
+
+        A klap hash is the base64 of a raw digest, so it is the right length
+        and, unlike the json hashes other transports store, not decodable.
+        """
+        try:
+            decoded = base64.b64decode(credentials_hash.encode(), validate=True)
+        except ValueError:
+            return False
+        if len(decoded) != len(cls.generate_auth_hash(Credentials())):
+            return False
+        try:
+            return not isinstance(json_loads(decoded), dict)
+        except (ValueError, UnicodeDecodeError):
+            return True
+
     async def perform_handshake1(self) -> tuple[bytes, bytes, bytes]:
         """Perform handshake1."""
         local_seed: bytes = secrets.token_bytes(16)
@@ -175,7 +181,7 @@ class KlapTransport(BaseTransport):
         url = self._app_url / "handshake1"
 
         response_status, response_data = await self._http_client.post(
-            url, data=payload, ssl=await self._get_ssl_context()
+            url, data=payload, ssl=await get_ssl_context()
         )
 
         if _LOGGER.isEnabledFor(logging.DEBUG):
@@ -222,48 +228,21 @@ class KlapTransport(BaseTransport):
             _LOGGER.debug("handshake1 hashes match with expected credentials")
             return local_seed, remote_seed, self._local_auth_hash  # type: ignore
 
-        # Now check against the default setup credentials
-        for key, value in DEFAULT_CREDENTIALS.items():
-            if key not in self._default_credentials_auth_hash:
-                default_credentials = get_default_credentials(value)
-                self._default_credentials_auth_hash[key] = self.generate_auth_hash(
-                    default_credentials
-                )
-
-            default_credentials_seed_auth_hash = self.handshake1_seed_auth_hash(
-                local_seed,
-                remote_seed,
-                self._default_credentials_auth_hash[key],  # type: ignore
-            )
-
-            if default_credentials_seed_auth_hash == server_hash:
-                _LOGGER.debug(
-                    "Device response did not match our expected hash on ip %s,"
-                    "but an authentication with %s default credentials worked",
-                    self._host,
-                    key,
-                )
-                return local_seed, remote_seed, self._default_credentials_auth_hash[key]  # type: ignore
-
-        # Finally check against blank credentials if not already blank
-        blank_creds = Credentials()
-        if self._credentials != blank_creds:
-            if not self._blank_auth_hash:
-                self._blank_auth_hash = self.generate_auth_hash(blank_creds)
-
-            blank_seed_auth_hash = self.handshake1_seed_auth_hash(
-                local_seed,
-                remote_seed,
-                self._blank_auth_hash,  # type: ignore
-            )
-
-            if blank_seed_auth_hash == server_hash:
+        for description, auth_hash, save_hash in self._fallback_auth_hashes():
+            if (
+                self.handshake1_seed_auth_hash(local_seed, remote_seed, auth_hash)
+                == server_hash
+            ):
                 _LOGGER.debug(
                     "Device response did not match our expected hash on ip %s, "
-                    "but an authentication with blank credentials worked",
+                    "but %s worked",
                     self._host,
+                    description,
                 )
-                return local_seed, remote_seed, self._blank_auth_hash  # type: ignore
+                if save_hash:
+                    # A stored hash has no e-mail to rebuild this one from
+                    self._local_auth_hash = auth_hash
+                return local_seed, remote_seed, auth_hash
 
         msg = (
             f"Device response did not match our challenge on ip {self._host}, "
@@ -271,6 +250,32 @@ class KlapTransport(BaseTransport):
         )
         _LOGGER.debug(msg)
         raise AuthenticationError(msg)
+
+    def _fallback_auth_hashes(self) -> list[tuple[str, bytes, bool]]:
+        """Return fallback descriptions, auth hashes and whether to save the hash."""
+        username = self._credentials.username if self._credentials else ""
+        setup_password = get_default_credentials(DEFAULT_CREDENTIALS["KASA"]).password
+        # The Kasa app uses this pair, with the e-mail trimmed and lowercased,
+        # when the discovery reply has ANS
+        fallbacks = [
+            (
+                "the account e-mail with the setup password",
+                Credentials(name, setup_password),
+                True,
+            )
+            for name in dict.fromkeys([username, username.strip().lower()])
+            if name
+        ]
+        fallbacks += [
+            (f"the {key} default credentials", get_default_credentials(value), False)
+            for key, value in DEFAULT_CREDENTIALS.items()
+        ]
+        fallbacks.append(("blank credentials", Credentials(), False))
+        return [
+            (description, self.generate_auth_hash(credentials), save_hash)
+            for description, credentials, save_hash in fallbacks
+            if credentials != self._credentials
+        ]
 
     async def perform_handshake2(
         self, local_seed: bytes, remote_seed: bytes, auth_hash: bytes
@@ -287,7 +292,7 @@ class KlapTransport(BaseTransport):
             url,
             data=payload,
             cookies_dict=self._session_cookie,
-            ssl=await self._get_ssl_context(),
+            ssl=await get_ssl_context(),
         )
 
         if _LOGGER.isEnabledFor(logging.DEBUG):
@@ -362,7 +367,7 @@ class KlapTransport(BaseTransport):
             params={"seq": seq},
             data=payload,
             cookies_dict=self._session_cookie,
-            ssl=await self._get_ssl_context(),
+            ssl=await get_ssl_context(),
         )
 
         msg = (
@@ -389,6 +394,18 @@ class KlapTransport(BaseTransport):
             if TYPE_CHECKING:
                 assert self._encryption_session
                 assert isinstance(response_data, bytes)
+            # A message is a 32 byte signature followed by whole AES blocks.
+            # Some devices answer with a plain html page instead.
+            if len(response_data) < 48 or (len(response_data) - 32) % 16:
+                raise KasaException(
+                    f"Device {self._host} sent a response that is not a KLAP "
+                    f"message ({len(response_data)} bytes): {response_data[:64]!r}"
+                )
+            if not self._encryption_session.is_signed(response_data, seq):
+                raise KasaException(
+                    f"Device {self._host} sent a response with an invalid "
+                    f"signature for request with seq {seq}"
+                )
             try:
                 decrypted_response = self._encryption_session.decrypt(response_data)
             except Exception as ex:
@@ -438,23 +455,6 @@ class KlapTransport(BaseTransport):
         """Return the MD5 hash of the username in this object."""
         un = creds.username
         return md5(un.encode())
-
-    # Copy & paste from sslaestransport.
-    def _create_ssl_context(self) -> ssl.SSLContext:
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        context.set_ciphers(self.CIPHERS)
-        context.check_hostname = False
-        context.verify_mode = ssl.CERT_NONE
-        return context
-
-    # Copy & paste from sslaestransport.
-    async def _get_ssl_context(self) -> ssl.SSLContext:
-        if not self._ssl_context:
-            loop = asyncio.get_running_loop()
-            self._ssl_context = await loop.run_in_executor(
-                None, self._create_ssl_context
-            )
-        return self._ssl_context
 
 
 class KlapTransportV2(KlapTransport):
@@ -544,6 +544,11 @@ class KlapEncryptionSession:
             self._sig + PACK_SIGNED_LONG(self._seq) + ciphertext
         ).digest()
         return (signature + ciphertext, self._seq)
+
+    def is_signed(self, msg: bytes, seq: int) -> bool:
+        """Return whether the message is signed for the request with seq."""
+        signature = _sha256(self._sig + PACK_SIGNED_LONG(seq) + msg[32:])
+        return hmac.compare_digest(msg[:32], signature)
 
     def decrypt(self, msg: bytes) -> str:
         """Decrypt the data."""
